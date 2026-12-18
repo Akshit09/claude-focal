@@ -1,0 +1,156 @@
+name: release
+
+# A tag like v0.5.0, on a commit of the default branch, runs the whole gate, builds the four
+# binaries, tries them, and makes a DRAFT GitHub release with the matching section of CHANGELOG.md
+# as its notes. A person tries the assets and publishes the draft by hand (see CONTRIBUTING.md,
+# "Releasing"). install.sh only ever sees published releases.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  FOCAL_E2E_LARGE_MB: 100
+
+jobs:
+  verify:
+    name: the tag is releasable
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: The tag is the version in Cargo.toml
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME is not v$version, the version in Cargo.toml"; exit 1; }
+      - name: The tagged commit is on the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git merge-base --is-ancestor "$GITHUB_SHA" "origin/$DEFAULT_BRANCH" || { echo "::error::$GITHUB_REF_NAME ($GITHUB_SHA) is not on $DEFAULT_BRANCH; only commits of the default branch are released"; exit 1; }
+      - name: CHANGELOG.md has a section for it
+        run: |
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md | grep -q '[^[:space:]]' || { echo "::error::CHANGELOG.md has no section '## ${GITHUB_REF_NAME#v}'"; exit 1; }
+
+  gate:
+    name: gate (${{ matrix.os }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (stable, with clippy)
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          rustup default stable
+      - name: scripts/remote-check.sh
+        run: bash scripts/remote-check.sh
+      - name: Logs, when it failed
+        if: failure()
+        run: |
+          for f in out/*.log; do echo "::group::$f"; tail -n 200 "$f"; echo "::endgroup::"; done
+
+  build:
+    name: build ${{ matrix.target }}
+    needs: gate
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      matrix:
+        include:
+          # try: "must" = the runner can run this binary, and it has to; "may" = it is tried and
+          # the outcome recorded, without failing the release (Intel macOS on an Apple-silicon
+          # runner; arm64 Linux on an x86_64 runner). suite: also the whole sandbox suite.
+          - { target: aarch64-apple-darwin, os: macos-latest, try: must, suite: false }
+          - { target: x86_64-apple-darwin, os: macos-latest, try: may, suite: false }
+          - { target: x86_64-unknown-linux-musl, os: ubuntu-latest, try: must, suite: true }
+          - { target: aarch64-unknown-linux-musl, os: ubuntu-latest, try: may, suite: false }
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (stable) and the target
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add "$TARGET"
+          echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      # The Linux binaries are static (musl), so they run on any distribution. Rust's own linker
+      # links them; no C toolchain for the target is needed.
+      - name: Build
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+        run: |
+          cargo build --release --locked --target "$TARGET"
+          file "target/$TARGET/release/focal"
+      - name: It runs and says its version
+        run: |
+          if out=$("target/$TARGET/release/focal" --version 2>&1); then
+            [ "$out" = "focal $VERSION" ] || { echo "::error::$TARGET says '$out', not 'focal $VERSION'"; exit 1; }
+            echo "::notice::$TARGET ran on this runner: $out"
+          elif [ "${{ matrix.try }}" = must ]; then
+            echo "::error::$TARGET did not run on this runner: $out"; exit 1
+          else
+            echo "::warning::$TARGET could not be run on this runner, so it is released untried: $out"
+          fi
+      - name: The sandbox suite against this binary
+        if: matrix.suite
+        run: python3 scripts/e2e.py "target/$TARGET/release/focal"
+      - name: Package
+        run: |
+          sh scripts/package.sh "target/$TARGET/release/focal" "$VERSION" "$TARGET" dist
+          ls -l dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: draft the release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          set -- focal-*.tar.gz
+          test $# -eq 4
+          sha256sum focal-*.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+      - name: Release notes from CHANGELOG.md
+        run: |
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md
+          cat notes.md
+      # A draft: nobody can download it, and "latest" still means the release before it, until a
+      # person publishes it.
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" dist/focal-*.tar.gz dist/SHA256SUMS --draft --verify-tag --title "focal ${GITHUB_REF_NAME#v}" --notes-file notes.md

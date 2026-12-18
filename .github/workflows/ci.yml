@@ -1,0 +1,84 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  # Shared runners are slow and noisy. With CI set (GitHub sets it), scripts/e2e.py reports its
+  # wall-clock limits as warnings, and accepts this smaller large-transcript file. Memory limits
+  # still fail.
+  FOCAL_E2E_LARGE_MB: 100
+
+jobs:
+  check:
+    name: check (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (stable, with clippy)
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --component llvm-tools-preview --no-self-update
+          rustup default stable
+          rustc --version && cargo --version && python3 --version
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: check-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      # Coverage is measured on Linux. Without the tool the gate reports a WARN, not a failure.
+      - name: cargo-llvm-cov
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-llvm-cov
+      # The same gate a developer runs: tests, clippy with warnings as errors, a release build,
+      # the sandbox suite against that build, and the budgets.
+      - name: scripts/remote-check.sh
+        run: bash scripts/remote-check.sh
+      - name: Logs, when it failed
+        if: failure()
+        run: |
+          for f in out/*.log; do echo "::group::$f"; tail -n 200 "$f"; echo "::endgroup::"; done
+      - name: Keep the logs, when it failed
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs-${{ matrix.os }}
+          path: out/*.log
+          if-no-files-found: ignore
+
+  msrv:
+    name: builds with the oldest supported Rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Rust (the rust-version in Cargo.toml)
+        run: |
+          msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+      - run: cargo "+$MSRV" build --locked
